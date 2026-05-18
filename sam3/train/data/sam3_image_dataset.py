@@ -8,21 +8,25 @@ import random
 import sys
 import traceback
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any
 
 import torch
 import torch.utils.data
 import torchvision
-from decord import cpu, VideoReader
-from iopath.common.file_io import g_pathmgr
 
+# decord is intentionally imported lazily inside the .mp4 branch below:
+# the package only ships cp39 wheels and is unmaintained, so importing it
+# at module load breaks any cp312+ environment that merely *imports* this
+# dataset class (e.g. via `sam3.model.sam3_tracker_base`) without ever
+# touching the video-frame code path.
+from iopath.common.file_io import g_pathmgr
 from PIL import Image as PILImage
 from PIL.Image import DecompressionBombError
+from torchvision.datasets.vision import VisionDataset
 
 from sam3.model.box_ops import box_xywh_to_xyxy
-from torchvision.datasets.vision import VisionDataset
 
 from .coco_json_loaders import COCO_FROM_JSON
 
@@ -42,7 +46,7 @@ class InferenceMetadata:
     original_category_id: int
 
     # Size of the raw image (height, width)
-    original_size: Tuple[int, int]
+    original_size: tuple[int, int]
 
     # Id of the object in the media
     object_id: int
@@ -52,7 +56,7 @@ class InferenceMetadata:
 
     # Whether it is for conditioning only, e.g., 0-th frame in TA is for conditioning
     # as we assume GT available in frame 0.
-    is_conditioning_only: Optional[bool] = False
+    is_conditioning_only: bool | None = False
 
 
 @dataclass
@@ -62,7 +66,7 @@ class FindQuery:
     image_id: int
 
     # In case of a find query, the list of object ids that have to be predicted
-    object_ids_output: List[int]
+    object_ids_output: list[int]
 
     # This is "instance exhaustivity".
     # true iff all instances are separable and annotated
@@ -74,24 +78,24 @@ class FindQuery:
 
     # Input geometry, initially in denormalized XYXY format. Then
     # 1. converted to normalized CxCyWH by the Normalize transform
-    input_bbox: Optional[torch.Tensor] = None
-    input_bbox_label: Optional[torch.Tensor] = None
+    input_bbox: torch.Tensor | None = None
+    input_bbox_label: torch.Tensor | None = None
 
     # Only for the PVS task
-    input_points: Optional[torch.Tensor] = None
+    input_points: torch.Tensor | None = None
 
-    semantic_target: Optional[torch.Tensor] = None
+    semantic_target: torch.Tensor | None = None
 
     # pixel exhaustivity: true iff the union of all segments (including crowds)
     # covers every pixel belonging to the target class
     # Note that instance_exhaustive implies pixel_exhaustive
-    is_pixel_exhaustive: Optional[bool] = None
+    is_pixel_exhaustive: bool | None = None
 
 
 @dataclass
 class FindQueryLoaded(FindQuery):
     # Must have default value since FindQuery has entries with default values
-    inference_metadata: Optional[InferenceMetadata] = None
+    inference_metadata: InferenceMetadata | None = None
 
 
 @dataclass
@@ -101,35 +105,35 @@ class Object:
     area: float
 
     # Id of the object in the media
-    object_id: Optional[int] = -1
+    object_id: int | None = -1
 
     # Index of the frame in the media (0 if single image)
-    frame_index: Optional[int] = -1
+    frame_index: int | None = -1
 
-    segment: Optional[Union[torch.Tensor, dict]] = None  # RLE dict or binary mask
+    segment: torch.Tensor | dict | None = None  # RLE dict or binary mask
 
     is_crowd: bool = False
 
-    source: Optional[str] = None
+    source: str | None = None
 
 
 @dataclass
 class Image:
-    data: Union[torch.Tensor, PILImage.Image]
-    objects: List[Object]
-    size: Tuple[int, int]  # (height, width)
+    data: torch.Tensor | PILImage.Image
+    objects: list[Object]
+    size: tuple[int, int]  # (height, width)
 
     # For blurring augmentation
-    blurring_mask: Optional[Dict[str, Any]] = None
+    blurring_mask: dict[str, Any] | None = None
 
 
 @dataclass
 class Datapoint:
     """Refers to an image/video and all its annotations"""
 
-    find_queries: List[FindQueryLoaded]
-    images: List[Image]
-    raw_images: Optional[List[PILImage.Image]] = None
+    find_queries: list[FindQueryLoaded]
+    images: list[Image]
+    raw_images: list[PILImage.Image] | None = None
 
 
 class CustomCocoDetectionAPI(VisionDataset):
@@ -144,6 +148,7 @@ class CustomCocoDetectionAPI(VisionDataset):
             target and transforms it.
         transforms (callable, optional): A function/transform that takes input sample and its target as entry
             and returns a transformed version.
+
     """
 
     def __init__(
@@ -153,7 +158,7 @@ class CustomCocoDetectionAPI(VisionDataset):
         load_segmentation: bool,
         fix_fname: bool = False,
         training: bool = True,
-        blurring_masks_path: Optional[str] = None,
+        blurring_masks_path: str | None = None,
         use_caching: bool = True,
         zstd_dict_path=None,
         filter_query=None,
@@ -166,7 +171,9 @@ class CustomCocoDetectionAPI(VisionDataset):
         self.use_caching = use_caching
         self.zstd_dict_path = zstd_dict_path
 
-        self.curr_epoch = 0  # Used in case data loader behavior changes across epochs
+        self.curr_epoch = (
+            0  # Used in case data loader behavior changes across epochs
+        )
         self.load_segmentation = load_segmentation
         self.fix_fname = fix_fname
         self.filter_query = filter_query
@@ -179,8 +186,8 @@ class CustomCocoDetectionAPI(VisionDataset):
         self.blurring_masks_path = blurring_masks_path
 
     def _load_images(
-        self, datapoint_id: int, img_ids_to_load: Optional[Set[int]] = None
-    ) -> Tuple[List[Tuple[int, PILImage.Image]], List[Dict[str, Any]]]:
+        self, datapoint_id: int, img_ids_to_load: set[int] | None = None
+    ) -> tuple[list[tuple[int, PILImage.Image]], list[dict[str, Any]]]:
         all_images = []
         all_img_metadata = []
         for current_meta in self.coco.loadImagesFromDatapoint(datapoint_id):
@@ -188,13 +195,17 @@ class CustomCocoDetectionAPI(VisionDataset):
             if img_ids_to_load is not None and img_id not in img_ids_to_load:
                 continue
             if self.fix_fname:
-                current_meta["file_name"] = current_meta["file_name"].split("/")[-1]
+                current_meta["file_name"] = current_meta["file_name"].split(
+                    "/"
+                )[-1]
             path = current_meta["file_name"]
             if self.blurring_masks_path is not None:
-                mask_fname = os.path.basename(path).replace(".jpg", "-mask.json")
+                mask_fname = os.path.basename(path).replace(
+                    ".jpg", "-mask.json"
+                )
                 mask_path = os.path.join(self.blurring_masks_path, mask_fname)
                 if os.path.exists(mask_path):
-                    with open(mask_path, "r") as fopen:
+                    with open(mask_path) as fopen:
                         current_meta["blurring_mask"] = json.load(fopen)
 
             all_img_metadata.append(current_meta)
@@ -202,6 +213,8 @@ class CustomCocoDetectionAPI(VisionDataset):
             try:
                 if ".mp4" in path and path[-4:] == ".mp4":
                     # Going to load a video frame
+                    from decord import VideoReader, cpu
+
                     video_path, frame = path.split("@")
                     video = VideoReader(video_path, ctx=cpu(0))
                     # Convert to PIL image
@@ -215,7 +228,9 @@ class CustomCocoDetectionAPI(VisionDataset):
                     )
                 else:
                     with g_pathmgr.open(path, "rb") as fopen:
-                        all_images.append((img_id, PILImage.open(fopen).convert("RGB")))
+                        all_images.append(
+                            (img_id, PILImage.open(fopen).convert("RGB"))
+                        )
             except FileNotFoundError as e:
                 print(f"File not found: {path} from dataset: {self.annFile}")
                 raise e
@@ -232,9 +247,9 @@ class CustomCocoDetectionAPI(VisionDataset):
         if self.coco is not None:
             return
 
-        assert g_pathmgr.isfile(
-            self.annFile
-        ), f"please provide valid annotation file. Missing: {self.annFile}"
+        assert g_pathmgr.isfile(self.annFile), (
+            f"please provide valid annotation file. Missing: {self.annFile}"
+        )
         annFile = g_pathmgr.get_local_path(self.annFile)
 
         if self.coco is not None:
@@ -242,7 +257,7 @@ class CustomCocoDetectionAPI(VisionDataset):
 
         self.coco = self.coco_json_loader(annFile)
         # Use a torch tensor here to optimize memory usage when using several dataloaders
-        ids_list = list(sorted(self.coco.getDatapointIds()))
+        ids_list = sorted(self.coco.getDatapointIds())
         if self.limit_ids is not None:
             local_random = random.Random(len(ids_list))
             local_random.shuffle(ids_list)
@@ -256,12 +271,16 @@ class CustomCocoDetectionAPI(VisionDataset):
         """A separate method for easy overriding in subclasses."""
         id = self.ids[index].item()
         pil_images, img_metadata = self._load_images(id)
-        queries, annotations = self.coco.loadQueriesAndAnnotationsFromDatapoint(id)
-        return self.load_queries(pil_images, annotations, queries, img_metadata)
+        queries, annotations = (
+            self.coco.loadQueriesAndAnnotationsFromDatapoint(id)
+        )
+        return self.load_queries(
+            pil_images, annotations, queries, img_metadata
+        )
 
     def load_queries(self, pil_images, annotations, queries, img_metadata):
         """Transform the raw image and queries into a Datapoint sample."""
-        images: List[Image] = []
+        images: list[Image] = []
         id2index_img = {}
         id2index_obj = {}
         id2index_find_query = {}
@@ -285,7 +304,9 @@ class CustomCocoDetectionAPI(VisionDataset):
 
         for annotation in annotations:
             image_id = id2index_img[annotation["image_id"]]
-            bbox = box_xywh_to_xyxy(torch.as_tensor(annotation["bbox"])).view(1, 4)
+            bbox = box_xywh_to_xyxy(torch.as_tensor(annotation["bbox"])).view(
+                1, 4
+            )
             h, w = id2imsize[annotation["image_id"]]
             bbox[:, 0::2].mul_(w).clamp_(min=0, max=w)
             bbox[:, 1::2].mul_(h).clamp_(min=0, max=h)
@@ -298,16 +319,24 @@ class CustomCocoDetectionAPI(VisionDataset):
                     bbox=bbox[0],
                     area=annotation["area"],
                     object_id=(
-                        annotation["object_id"] if "object_id" in annotation else -1
+                        annotation["object_id"]
+                        if "object_id" in annotation
+                        else -1
                     ),
                     frame_index=(
-                        annotation["frame_index"] if "frame_index" in annotation else -1
+                        annotation["frame_index"]
+                        if "frame_index" in annotation
+                        else -1
                     ),
                     segment=segment,
                     is_crowd=(
-                        annotation["is_crowd"] if "is_crowd" in annotation else None
+                        annotation["is_crowd"]
+                        if "is_crowd" in annotation
+                        else None
                     ),
-                    source=annotation["source"] if "source" in annotation else "",
+                    source=annotation["source"]
+                    if "source" in annotation
+                    else "",
                 )
             )
             id2index_obj[annotation["id"]] = len(images[image_id].objects) - 1
@@ -324,9 +353,9 @@ class CustomCocoDetectionAPI(VisionDataset):
         else:
             num_queries_per_stage = stage2num_queries.most_common(1)[0][1]
         for stage, num_queries in stage2num_queries.items():
-            assert (
-                num_queries == num_queries_per_stage
-            ), f"Number of queries in stage {stage} is {num_queries}, expected {num_queries_per_stage}"
+            assert num_queries == num_queries_per_stage, (
+                f"Number of queries in stage {stage} is {num_queries}, expected {num_queries_per_stage}"
+            )
 
         for query_id, query in enumerate(queries):
             h, w = id2imsize[query["image_id"]]
@@ -335,10 +364,15 @@ class CustomCocoDetectionAPI(VisionDataset):
                 and query["input_box"] is not None
                 and len(query["input_box"]) > 0
             ):
-                bbox = box_xywh_to_xyxy(torch.as_tensor(query["input_box"])).view(-1, 4)
+                bbox = box_xywh_to_xyxy(
+                    torch.as_tensor(query["input_box"])
+                ).view(-1, 4)
                 bbox[:, 0::2].mul_(w).clamp_(min=0, max=w)
                 bbox[:, 1::2].mul_(h).clamp_(min=0, max=h)
-                if "input_box_label" in query and query["input_box_label"] is not None:
+                if (
+                    "input_box_label" in query
+                    and query["input_box_label"] is not None
+                ):
                     bbox_label = torch.as_tensor(
                         query["input_box_label"], dtype=torch.long
                     ).view(-1)
@@ -359,13 +393,17 @@ class CustomCocoDetectionAPI(VisionDataset):
 
             try:
                 original_image_id = int(
-                    img_metadata[id2index_img[query["image_id"]]]["original_img_id"]
+                    img_metadata[id2index_img[query["image_id"]]][
+                        "original_img_id"
+                    ]
                 )
             except ValueError:
                 original_image_id = -1
 
             try:
-                img_metadata_query = img_metadata[id2index_img[query["image_id"]]]
+                img_metadata_query = img_metadata[
+                    id2index_img[query["image_id"]]
+                ]
                 coco_image_id = (
                     int(img_metadata_query["coco_img_id"])
                     if "coco_img_id" in img_metadata_query
@@ -395,27 +433,34 @@ class CustomCocoDetectionAPI(VisionDataset):
                     # id=query["id"],
                     # query_type=qtype,
                     query_text=(
-                        query["query_text"] if query["query_text"] is not None else ""
+                        query["query_text"]
+                        if query["query_text"] is not None
+                        else ""
                     ),
                     image_id=id2index_img[query["image_id"]],
                     input_bbox=bbox,
                     input_bbox_label=bbox_label,
                     input_points=points,
                     object_ids_output=[
-                        id2index_obj[obj_id] for obj_id in query["object_ids_output"]
+                        id2index_obj[obj_id]
+                        for obj_id in query["object_ids_output"]
                     ],
                     is_exhaustive=query["is_exhaustive"],
                     is_pixel_exhaustive=(
                         query["is_pixel_exhaustive"]
                         if "is_pixel_exhaustive" in query
                         else (
-                            query["is_exhaustive"] if query["is_exhaustive"] else None
+                            query["is_exhaustive"]
+                            if query["is_exhaustive"]
+                            else None
                         )
                     ),
                     query_processing_order=query["query_processing_order"],
                     inference_metadata=InferenceMetadata(
                         coco_image_id=-1 if self.training else coco_image_id,
-                        original_image_id=(-1 if self.training else original_image_id),
+                        original_image_id=(
+                            -1 if self.training else original_image_id
+                        ),
                         frame_index=frame_index,
                         original_category_id=original_category_id,
                         original_size=(h, w),
@@ -448,7 +493,7 @@ class Sam3ImageDataset(CustomCocoDetectionAPI):
         max_val_queries: int = 300,
         fix_fname: bool = False,
         is_sharded_annotation_dir: bool = False,
-        blurring_masks_path: Optional[str] = None,
+        blurring_masks_path: str | None = None,
         use_caching: bool = True,
         zstd_dict_path=None,
         filter_query=None,
@@ -501,7 +546,9 @@ class Sam3ImageDataset(CustomCocoDetectionAPI):
                         )
 
                 max_queries = (
-                    self.max_train_queries if self.training else self.max_val_queries
+                    self.max_train_queries
+                    if self.training
+                    else self.max_val_queries
                 )
 
                 if len(datapoint.find_queries) > max_queries:
@@ -516,7 +563,9 @@ class Sam3ImageDataset(CustomCocoDetectionAPI):
 
                 break
             except (DecompressionBombError, OSError, ValueError) as error:
-                sys.stderr.write(f"ERROR: got loading error on datapoint {idx}\n")
+                sys.stderr.write(
+                    f"ERROR: got loading error on datapoint {idx}\n"
+                )
                 sys.stderr.write(f"Exception: {error}\n")
                 sys.stderr.write(traceback.format_exc())
                 idx = (idx + 1) % len(self)
